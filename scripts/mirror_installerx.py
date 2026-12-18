@@ -19,6 +19,8 @@ TAG = re.compile(r"(?:[0-9]{2}\.[0-9]{2}(?:\.[0-9]{2})?|v[0-9]+\.[0-9]+\.[0-9]+)
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 OUT = Path("release-assets")
+SIGNER_PIN = Path(__file__).resolve().parents[1] / "upstream-signer.sha256"
+SIGNER_LINE = re.compile(r"Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-f]{64})", re.ASCII)
 
 
 def official_tag(value):
@@ -74,9 +76,12 @@ def inspect_release(release, requested=""):
         raise ValueError("Expected exactly one official online APK")
     asset = matches[0]
     digest = asset.get("digest")
-    if digest is not None and (not isinstance(digest, str) or not DIGEST.fullmatch(digest)):
-        raise ValueError("Malformed upstream APK digest")
-    return tag, apk, digest
+    if not isinstance(digest, str) or not DIGEST.fullmatch(digest):
+        raise ValueError("Missing or malformed upstream APK digest")
+    size = asset.get("size")
+    if type(size) is not int or size <= 0 or asset.get("state") != "uploaded":
+        raise ValueError("Missing or invalid upstream APK size or state")
+    return tag, apk, digest, size
 
 
 def names(tag, sha):
@@ -124,7 +129,25 @@ def check_archives(apk, source, sha):
             raise ValueError("Source archive root does not match the requested commit")
 
 
-def download_payload(tag, sha, digest, directory):
+def verify_signer(apk):
+    """Check the verified APK's one expected signing certificate."""
+    expected = SIGNER_PIN.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("Invalid upstream signer pin")
+    result = subprocess.run(
+        [os.environ["APKSIGNER"], "verify", "--print-certs", str(apk)],
+        check=True, capture_output=True, text=True, encoding="utf-8",
+    )
+    reported = [
+        match.group(1)
+        for line in result.stdout.splitlines()
+        if (match := SIGNER_LINE.fullmatch(line))
+    ]
+    if reported != [expected]:
+        raise ValueError("Upstream APK signer does not match the pinned certificate")
+
+
+def download_payload(tag, sha, digest, size, directory):
     """Fetch and verify only public upstream files; never writes to GitHub."""
     apk_name, source_name = names(tag, sha)
     directory.mkdir()
@@ -134,8 +157,11 @@ def download_payload(tag, sha, digest, directory):
     )
     apk = directory / apk_name
     source = directory / source_name
-    if digest is not None and f"sha256:{file_digest(apk)}" != digest:
+    if apk.stat().st_size != size:
+        raise ValueError("Downloaded APK differs from the upstream release size")
+    if f"sha256:{file_digest(apk)}" != digest:
         raise ValueError("Downloaded APK differs from the upstream release digest")
+    verify_signer(apk)
     with source.open("wb") as target:
         run_gh("api", "--hostname", "github.com", f"repos/{UPSTREAM}/tarball/{sha}", stdout=target)
     check_archives(apk, source, sha)
@@ -150,22 +176,25 @@ def prepare(requested, directory=OUT):
         official_tag(requested)
     endpoint = f"tags/{requested}" if requested else "latest"
     release = api(f"repos/{UPSTREAM}/releases/{endpoint}")
-    tag, _apk_name, digest = inspect_release(release, requested)
+    tag, _apk_name, digest, size = inspect_release(release, requested)
     if release_exists(tag):
         print(f"Mirror already has {tag}; nothing to do.")
         return None
     assert_no_orphan_tag(tag)
     sha = resolve_tag(tag)
-    download_payload(tag, sha, digest, directory)
+    download_payload(tag, sha, digest, size, directory)
     return tag, sha
 
 
-def publish(tag, source_sha, directory=OUT):
+def publish(tag, source_sha, directory=OUT, *, requested=""):
     """Only intended for the write-permission job on this repository's main."""
     apk, source = names(tag, source_sha)
     if os.environ.get("GITHUB_REPOSITORY") != MIRROR or os.environ.get("GITHUB_REF") != "refs/heads/main":
         raise ValueError("Publishing is restricted to the mirror repository's main branch")
     target = commit_id(os.environ["GITHUB_SHA"])
+    if requested and official_tag(requested) != tag:
+        raise ValueError("Manual version does not match the prepared mirror")
+    latest = ("--latest=false",) if requested else ()
     expected = {apk, source, "SHA256SUMS.txt"}
     if {entry.name for entry in directory.iterdir()} != expected or any(
         not (directory / name).is_file() or (directory / name).is_symlink() for name in expected
@@ -186,6 +215,7 @@ def publish(tag, source_sha, directory=OUT):
     run_gh(
         "release", "create", tag, "--repo", f"github.com/{MIRROR}",
         "--target", target, "--title", f"InstallerX-Revived {tag}", "--notes", notes,
+        *latest,
         *(str(directory / name) for name in (apk, source, "SHA256SUMS.txt")),
     )
 
@@ -194,7 +224,10 @@ def main():
     if len(sys.argv) != 2 or sys.argv[1] not in {"prepare", "publish"}:
         raise ValueError("Usage: mirror_installerx.py prepare|publish")
     if sys.argv[1] == "publish":
-        publish(os.environ["MIRROR_VERSION"], os.environ["MIRROR_SOURCE_COMMIT"])
+        publish(
+            os.environ["MIRROR_VERSION"], os.environ["MIRROR_SOURCE_COMMIT"],
+            requested=os.environ.get("UPSTREAM_VERSION", ""),
+        )
         return
     result = prepare(os.environ.get("UPSTREAM_VERSION", ""))
     if result and os.environ.get("GITHUB_OUTPUT"):

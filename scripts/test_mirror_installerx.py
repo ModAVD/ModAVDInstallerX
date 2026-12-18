@@ -8,12 +8,13 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-import mirror_installerx as mirror
+from scripts import mirror_installerx as mirror
 
 
 UPSTREAM_COMMIT = "816ea54141c452934de71f40813872ad88079e79"
 TAG = "26.09"
 APK, SOURCE = mirror.names(TAG, UPSTREAM_COMMIT)
+DIGEST = "sha256:" + "a" * 64
 
 
 def release(**overrides):
@@ -21,7 +22,7 @@ def release(**overrides):
         "tag_name": TAG,
         "draft": False,
         "prerelease": False,
-        "assets": [{"name": APK, "digest": None}],
+        "assets": [{"name": APK, "digest": DIGEST, "size": 20, "state": "uploaded"}],
     }
     data.update(overrides)
     return data
@@ -41,7 +42,35 @@ class MirrorTests(unittest.TestCase):
                      release(assets=[{"name": APK}, {"name": APK}]), release(tag_name="27.01")]:
             with self.subTest(data=data), self.assertRaises(ValueError):
                 mirror.inspect_release(data, TAG)
-        self.assertEqual(mirror.inspect_release(release(), TAG), (TAG, APK, None))
+        self.assertEqual(mirror.inspect_release(release(), TAG), (TAG, APK, DIGEST, 20))
+
+    def test_digest_size_and_upload_state_are_mandatory(self):
+        for changed in (
+            {"digest": None}, {"digest": "bad"}, {"size": None}, {"size": True},
+            {"size": 0}, {"size": "20"}, {"state": "new"},
+        ):
+            data = release()
+            data["assets"][0].update(changed)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                mirror.inspect_release(data)
+
+    def test_apksigner_requires_exactly_one_pinned_verified_certificate(self):
+        pinned = mirror.SIGNER_PIN.read_text(encoding="ascii").strip()
+        good = f"Signer #1 certificate SHA-256 digest: {pinned}"
+        for output, passes in (
+            (good, True), ("", False), (good + "\n" + good, False),
+            (good.replace(pinned, "0" * 64), False),
+        ):
+            with self.subTest(output=output), patch.dict(os.environ, {"APKSIGNER": "apksigner"}), patch.object(
+                mirror.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=output)
+            ) as run:
+                if passes:
+                    mirror.verify_signer(Path("fixture.apk"))
+                    self.assertEqual(run.call_args.args[0], ["apksigner", "verify", "--print-certs", "fixture.apk"])
+                    self.assertTrue(run.call_args.kwargs["check"])
+                else:
+                    with self.assertRaisesRegex(ValueError, "signer"):
+                        mirror.verify_signer(Path("fixture.apk"))
 
     def test_api_only_404_is_optional(self):
         for status in (401, 403, 404, 429, 500):
@@ -99,8 +128,8 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(mirror.checksum_file(path, SOURCE, APK), expected.encode("ascii"))
 
     def test_upstream_digest_and_tag_race_fail_closed(self):
-        for changed in (False, True):
-            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as work:
+        for outcome in ("digest", "size", "tag changed"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as work:
                 path = Path(work) / "release-assets"
                 fixture = Path(work) / "fixture"
                 fixture.mkdir()
@@ -115,10 +144,13 @@ class MirrorTests(unittest.TestCase):
 
                 with patch.object(mirror, "run_gh", side_effect=fake_gh), patch.object(
                     mirror, "resolve_tag", return_value="b" * 40
-                ):
-                    digest = None if changed else "sha256:" + "0" * 64
-                    with self.assertRaisesRegex(ValueError, "tag changed" if changed else "digest"):
-                        mirror.download_payload(TAG, UPSTREAM_COMMIT, digest, path)
+                ), patch.object(mirror, "verify_signer") as verify:
+                    payload = (fixture / APK).read_bytes()
+                    digest = "sha256:" + (hashlib.sha256(payload).hexdigest() if outcome != "digest" else "0" * 64)
+                    size = len(payload) + (outcome == "size")
+                    with self.assertRaisesRegex(ValueError, outcome):
+                        mirror.download_payload(TAG, UPSTREAM_COMMIT, digest, size, path)
+                    self.assertEqual(verify.call_count, int(outcome == "tag changed"))
                     self.assertFalse((path / "SHA256SUMS.txt").exists())
 
 
@@ -147,10 +179,15 @@ class MirrorTests(unittest.TestCase):
                 self.assertEqual(command[:3], ("release", "create", TAG))
                 self.assertEqual(command[-3:], tuple(str(path / name) for name in (APK, SOURCE, sums.name)))
                 self.assertNotIn("--draft", command)
+                self.assertNotIn("--latest=false", command)
+                mirror.publish(TAG, UPSTREAM_COMMIT, path, requested=TAG)
+                self.assertIn("--latest=false", gh.call_args.args)
+                with self.assertRaisesRegex(ValueError, "Manual version"):
+                    mirror.publish(TAG, UPSTREAM_COMMIT, path, requested="26.05")
                 sums.write_bytes(b"wrong")
                 with self.assertRaisesRegex(ValueError, "checksum mismatch"):
                     mirror.publish(TAG, UPSTREAM_COMMIT, path)
-                self.assertEqual(gh.call_count, 1)
+                self.assertEqual(gh.call_count, 2)
 
 
 if __name__ == "__main__":
