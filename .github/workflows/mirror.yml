@@ -30,6 +30,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Locate official Android apksigner
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=36.1.0
+          tools="$ANDROID_HOME/build-tools/$revision"
+          if [[ ! -x "$tools/apksigner" ]]; then
+            sdkmanager --install "build-tools;$revision"
+          fi
+          test -x "$tools/apksigner"
+          grep -Fxq -- "Pkg.Revision=$revision" "$tools/source.properties"
+          printf 'APKSIGNER=%s\n' "$tools/apksigner" >> "$GITHUB_ENV"
       - name: Fetch upstream APK and commit source
         id: stage
         env:
@@ -64,4 +76,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           MIRROR_VERSION: ${{ needs.prepare.outputs.version }}
           MIRROR_SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
+          UPSTREAM_VERSION: ${{ inputs.version }}
         run: python3 scripts/mirror_installerx.py publish
